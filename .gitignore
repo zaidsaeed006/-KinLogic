@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+database/kinlogic.db
+database/kinlogic.db-*
+
+backend/database_facts.pl
+
+# Legacy scripts
+backend/create_database.py
+backend/create_ontology.py
+backend/family_manager_backup.py
+backend/migrate_families.py
+backend/migrate_spouses.py
+
+# Generated ontology files
+ontology/*.owl
