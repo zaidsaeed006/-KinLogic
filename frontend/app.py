@@ -2,11 +2,13 @@
 import streamlit as st
 import sys
 import html
+import logging
 import base64
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(BASE_DIR))
 
@@ -858,9 +860,16 @@ def calculate_generations(persons, relationships):
 try:
     current_user = get_current_user()
 
-except Exception:
-    st.error("Authentication service is temporarily unavailable.")
-    st.stop()
+except Exception as error:
+
+    logger.error(
+        "KinLogic signup failed. Error type: %s",
+        type(error).__name__
+    )
+
+    st.error(
+        "Signup failed. Please try again."
+    )
 
 
 # =====================================
