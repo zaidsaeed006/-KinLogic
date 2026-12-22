@@ -860,16 +860,8 @@ def calculate_generations(persons, relationships):
 try:
     current_user = get_current_user()
 
-except Exception as error:
-
-    logger.error(
-        "KinLogic signup failed. Error type: %s",
-        type(error).__name__
-    )
-
-    st.error(
-         f"Signup failed. Error type: {type(error).__name__}"
-    )
+except Exception:
+    current_user = None
 
 
 # =====================================
@@ -1124,10 +1116,15 @@ with profile_col:
                                         "Account created. Verify your email before login."
                                     )
 
-                            except Exception:
+                            except Exception as error:
+
+                                logger.error(
+                                    "KinLogic signup failed. Error type: %s",
+                                    type(error).__name__
+                                )
 
                                 st.error(
-                                    "Signup failed. Please try again."
+                                    f"Signup failed. Error type: {type(error).__name__}"
                                 )
 
 
