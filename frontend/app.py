@@ -868,7 +868,7 @@ except Exception as error:
     )
 
     st.error(
-        "Signup failed. Please try again."
+         f"Signup failed. Error type: {type(error).__name__}"
     )
 
 
