@@ -1,18 +1,73 @@
+from backend.supabase_client import get_supabase_client
 
-import sqlite3
-from pathlib import Path
-from backend.config import DB_PATH
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-
+from backend.supabase_repository import (
+    get_families as repository_get_families,
+    get_family,
+    get_family_data,
+    create_family as repository_create_family,
+    add_person,
+    add_parent_relationship,
+    add_spouse_relationship,
+    delete_person,
+    delete_family as repository_delete_family,
+)
 
 
 # =====================================
-# DATABASE CONNECTION
+# DATABASE / FAMILY HELPERS
 # =====================================
 
 def get_connection():
-    return sqlite3.connect(DB_PATH)
+    return get_supabase_client()
+
+
+def _get_family_data(family_id):
+    return get_family_data(family_id)
+
+
+def _get_person(name, family_id):
+
+    if not name:
+        return None
+
+    data = _get_family_data(family_id)
+
+    for person in data["persons"]:
+
+        if person["name"].lower() == name.strip().lower():
+            return person
+
+    return None
+
+
+def _check_editable_family(family_id):
+
+    family = get_family(family_id)
+
+    if not family:
+        return False, "Selected family does not exist."
+
+    if family.get("is_demo"):
+        return False, "Khan Family demo is read-only."
+
+    return True, family
+
+
+def _cleanup_person_relationships(family_id, person_id):
+
+    client = get_connection()
+
+    client.table("relationships").delete().eq(
+        "family_id", str(family_id)
+    ).or_(
+        f"parent_id.eq.{person_id},child_id.eq.{person_id}"
+    ).execute()
+
+    client.table("spouse_relationships").delete().eq(
+        "family_id", str(family_id)
+    ).or_(
+        f"person1_id.eq.{person_id},person2_id.eq.{person_id}"
+    ).execute()
 
 
 # =====================================
@@ -21,20 +76,12 @@ def get_connection():
 
 def get_families():
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
-        cursor.execute("""
-            SELECT id, name
-            FROM families
-            ORDER BY id
-        """)
+        return repository_get_families()
 
-        return cursor.fetchall()
-
-    finally:
-        connection.close()
+    except Exception as error:
+        print(f"Family loading error: {error}")
+        return []
 
 
 # =====================================
@@ -48,34 +95,20 @@ def create_family(name):
     if not name:
         return False, "Please enter a family name."
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            INSERT INTO families (name)
-            VALUES (?)
-        """, (name,))
-
-        connection.commit()
+        repository_create_family(name)
 
         return True, f"{name} created successfully!"
 
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "This family name already exists."
-
     except Exception as error:
 
-        connection.rollback()
+        message = str(error)
 
-        return False, str(error)
+        if "duplicate" in message.lower() or "unique" in message.lower():
+            return False, "This family name already exists."
 
-    finally:
-        connection.close()
+        return False, message
 
 
 # =====================================
@@ -109,45 +142,19 @@ def add_individual(name, gender, family_id):
     if not valid:
         return False, result
 
-    name = result
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            SELECT id
-            FROM families
-            WHERE id = ?
-        """, (family_id,))
+        editable, message = _check_editable_family(family_id)
 
-        if not cursor.fetchone():
-            return False, "Selected family does not exist."
+        if not editable:
+            return False, message
 
-        cursor.execute("""
-            INSERT INTO persons (name, gender, family_id)
-            VALUES (?, ?, ?)
-        """, (name, gender, family_id))
+        add_person(family_id, result, gender)
 
-        connection.commit()
-
-        return True, f"{name} added successfully!"
-
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "This member already exists in the selected family."
+        return True, f"{result} added successfully!"
 
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
-
-    finally:
-        connection.close()
 
 
 # =====================================
@@ -169,84 +176,68 @@ def add_family_member(name, gender, father, mother, family_id):
     if father == mother:
         return False, "Father and mother cannot be the same person."
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            SELECT id, gender
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (father, family_id))
+        editable, message = _check_editable_family(family_id)
 
-        father_record = cursor.fetchone()
+        if not editable:
+            return False, message
+
+        father_record = _get_person(father, family_id)
+
+        mother_record = _get_person(mother, family_id)
 
         if not father_record:
-            return False, "Father not found in selected family."
+            return False, "Father not found."
 
-        father_id, father_gender = father_record
-
-        if father_gender != "Male":
+        if father_record["gender"] != "Male":
             return False, "Selected father must be male."
 
-        cursor.execute("""
-            SELECT id, gender
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (mother, family_id))
-
-        mother_record = cursor.fetchone()
-
         if not mother_record:
-            return False, "Mother not found in selected family."
+            return False, "Mother not found."
 
-        mother_id, mother_gender = mother_record
-
-        if mother_gender != "Female":
+        if mother_record["gender"] != "Female":
             return False, "Selected mother must be female."
 
-        cursor.execute("""
-            INSERT INTO persons (name, gender, family_id)
-            VALUES (?, ?, ?)
-        """, (name, gender, family_id))
+        child = add_person(family_id, name, gender)
 
-        child_id = cursor.lastrowid
+        try:
 
-        cursor.execute("""
-            INSERT INTO relationships
-                (parent_id, child_id, family_id)
-            VALUES (?, ?, ?)
-        """, (father_id, child_id, family_id))
+            add_parent_relationship(
+                family_id,
+                father_record["id"],
+                child["id"]
+            )
 
-        cursor.execute("""
-            INSERT INTO relationships
-                (parent_id, child_id, family_id)
-            VALUES (?, ?, ?)
-        """, (mother_id, child_id, family_id))
+            add_parent_relationship(
+                family_id,
+                mother_record["id"],
+                child["id"]
+            )
 
-        connection.commit()
+        except Exception:
+
+            _cleanup_person_relationships(
+                family_id,
+                child["id"]
+            )
+
+            get_connection().table("persons").delete().eq(
+                "id", child["id"]
+            ).eq(
+                "family_id", str(family_id)
+            ).execute()
+
+            raise
 
         return True, f"{name} added successfully!"
 
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "Member already exists or relationship is invalid."
-
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
-
-    finally:
-        connection.close()
 
 
 # =====================================
-# ADD SPOUSE
+# ADD NEW SPOUSE
 # =====================================
 
 def add_spouse(name, gender, person_name, family_id):
@@ -258,64 +249,116 @@ def add_spouse(name, gender, person_name, family_id):
 
     name = result
 
-    if not person_name:
-        return False, "Please select a family member."
-
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            SELECT id, gender
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (person_name, family_id))
+        editable, message = _check_editable_family(family_id)
 
-        person = cursor.fetchone()
+        if not editable:
+            return False, message
+
+        person = _get_person(person_name, family_id)
 
         if not person:
             return False, "Selected person not found."
 
-        person_id, person_gender = person
-
-        if person_gender == gender:
+        if person["gender"] == gender:
             return False, "Spouses must have different genders."
 
-        cursor.execute("""
-            INSERT INTO persons (name, gender, family_id)
-            VALUES (?, ?, ?)
-        """, (name, gender, family_id))
+        spouse = add_person(family_id, name, gender)
 
-        spouse_id = cursor.lastrowid
+        try:
 
-        first_id = min(person_id, spouse_id)
-        second_id = max(person_id, spouse_id)
+            first_id, second_id = sorted([
+                person["id"],
+                spouse["id"]
+            ])
 
-        cursor.execute("""
-            INSERT INTO spouse_relationships
-                (person1_id, person2_id, family_id)
-            VALUES (?, ?, ?)
-        """, (first_id, second_id, family_id))
+            add_spouse_relationship(
+                family_id,
+                first_id,
+                second_id
+            )
 
-        connection.commit()
+        except Exception:
+
+            get_connection().table("persons").delete().eq(
+                "id", spouse["id"]
+            ).eq(
+                "family_id", str(family_id)
+            ).execute()
+
+            raise
 
         return True, f"{name} added as spouse successfully!"
 
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "Member already exists or spouse relationship is invalid."
-
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
 
-    finally:
-        connection.close()
+
+# =====================================
+# ADD EXISTING MEMBER AS SPOUSE
+# =====================================
+
+def add_existing_spouse(person1_name, person2_name, family_id):
+
+    if not person1_name or not person2_name:
+        return False, "Select both family members."
+
+    if person1_name.strip().lower() == person2_name.strip().lower():
+        return False, "A member cannot be their own spouse."
+
+    try:
+
+        editable, message = _check_editable_family(family_id)
+
+        if not editable:
+            return False, message
+
+        person1 = _get_person(person1_name, family_id)
+
+        person2 = _get_person(person2_name, family_id)
+
+        if not person1 or not person2:
+            return False, "One or both members were not found."
+
+        if person1["gender"] == person2["gender"]:
+            return False, "Husband and wife must have different genders."
+
+        data = _get_family_data(family_id)
+
+        for relationship in data["spouse_relationships"]:
+
+            existing_pair = {
+                relationship["person1_id"],
+                relationship["person2_id"]
+            }
+
+            selected_pair = {
+                person1["id"],
+                person2["id"]
+            }
+
+            if existing_pair == selected_pair:
+                return False, "These members are already spouses."
+
+        first_id, second_id = sorted([
+            person1["id"],
+            person2["id"]
+        ])
+
+        add_spouse_relationship(
+            family_id,
+            first_id,
+            second_id
+        )
+
+        return True, (
+            f"{person1_name} and {person2_name} "
+            "are now linked as spouses!"
+        )
+
+    except Exception as error:
+        return False, str(error)
 
 
 # =====================================
@@ -331,9 +374,6 @@ def add_parent(name, gender, child_name, parent_role, family_id):
 
     name = result
 
-    if not child_name:
-        return False, "Please select a family member."
-
     if parent_role not in ["Father", "Mother"]:
         return False, "Invalid parent role."
 
@@ -343,69 +383,61 @@ def add_parent(name, gender, child_name, parent_role, family_id):
     }
 
     if gender != required_gender[parent_role]:
-        return False, f"{parent_role} must have gender {required_gender[parent_role]}."
-
-    connection = get_connection()
-    cursor = connection.cursor()
+        return False, f"{parent_role} must be {required_gender[parent_role]}."
 
     try:
 
-        cursor.execute("""
-            SELECT id
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (child_name, family_id))
+        editable, message = _check_editable_family(family_id)
 
-        child = cursor.fetchone()
+        if not editable:
+            return False, message
+
+        child = _get_person(child_name, family_id)
 
         if not child:
             return False, "Selected family member not found."
 
-        child_id = child[0]
+        data = _get_family_data(family_id)
 
-        cursor.execute("""
-            SELECT r.id
-            FROM relationships r
-            JOIN persons p ON r.parent_id = p.id
-            WHERE r.child_id = ?
-            AND r.family_id = ?
-            AND p.gender = ?
-        """, (child_id, family_id, required_gender[parent_role]))
+        for relationship in data["relationships"]:
 
-        if cursor.fetchone():
-            return False, f"This member already has a {parent_role.lower()} recorded."
+            if relationship["child_id"] == child["id"]:
 
-        cursor.execute("""
-            INSERT INTO persons (name, gender, family_id)
-            VALUES (?, ?, ?)
-        """, (name, gender, family_id))
+                parent = next(
+                    (
+                        person for person in data["persons"]
+                        if person["id"] == relationship["parent_id"]
+                    ),
+                    None
+                )
 
-        parent_id = cursor.lastrowid
+                if parent and parent["gender"] == required_gender[parent_role]:
+                    return False, f"This member already has a {parent_role.lower()}."
 
-        cursor.execute("""
-            INSERT INTO relationships
-                (parent_id, child_id, family_id)
-            VALUES (?, ?, ?)
-        """, (parent_id, child_id, family_id))
+        parent = add_person(family_id, name, gender)
 
-        connection.commit()
+        try:
+
+            add_parent_relationship(
+                family_id,
+                parent["id"],
+                child["id"]
+            )
+
+        except Exception:
+
+            get_connection().table("persons").delete().eq(
+                "id", parent["id"]
+            ).eq(
+                "family_id", str(family_id)
+            ).execute()
+
+            raise
 
         return True, f"{name} added as {parent_role.lower()} successfully!"
 
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "Member already exists or relationship is invalid."
-
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
-
-    finally:
-        connection.close()
 
 
 # =====================================
@@ -417,7 +449,10 @@ def add_existing_parent(parent_name, child_name, parent_role, family_id):
     if parent_role not in ["Father", "Mother"]:
         return False, "Invalid parent role."
 
-    if parent_name == child_name:
+    if not parent_name or not child_name:
+        return False, "Select both family members."
+
+    if parent_name.strip().lower() == child_name.strip().lower():
         return False, "A member cannot be their own parent."
 
     required_gender = {
@@ -425,108 +460,81 @@ def add_existing_parent(parent_name, child_name, parent_role, family_id):
         "Mother": "Female"
     }
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            SELECT id, gender
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (parent_name, family_id))
+        editable, message = _check_editable_family(family_id)
 
-        parent = cursor.fetchone()
+        if not editable:
+            return False, message
 
-        if not parent:
-            return False, "Selected parent does not exist."
+        parent = _get_person(parent_name, family_id)
 
-        parent_id, parent_gender = parent
+        child = _get_person(child_name, family_id)
 
-        if parent_gender != required_gender[parent_role]:
+        if not parent or not child:
+            return False, "Selected member not found."
+
+        if parent["gender"] != required_gender[parent_role]:
             return False, f"Selected parent must be {required_gender[parent_role]}."
 
-        cursor.execute("""
-            SELECT id
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (child_name, family_id))
+        data = _get_family_data(family_id)
 
-        child = cursor.fetchone()
+        for relationship in data["relationships"]:
 
-        if not child:
-            return False, "Selected child does not exist."
+            if (
+                relationship["parent_id"] == parent["id"]
+                and relationship["child_id"] == child["id"]
+            ):
+                return False, "This parent relationship already exists."
 
-        child_id = child[0]
+            if relationship["child_id"] == child["id"]:
 
-        cursor.execute("""
-            SELECT id
-            FROM relationships
-            WHERE parent_id = ?
-            AND child_id = ?
-            AND family_id = ?
-        """, (parent_id, child_id, family_id))
+                existing_parent = next(
+                    (
+                        person for person in data["persons"]
+                        if person["id"] == relationship["parent_id"]
+                    ),
+                    None
+                )
 
-        if cursor.fetchone():
-            return False, "This parent relationship already exists."
+                if (
+                    existing_parent
+                    and existing_parent["gender"] == required_gender[parent_role]
+                ):
+                    return False, f"This member already has a {parent_role.lower()}."
 
-        cursor.execute("""
-            SELECT r.id
-            FROM relationships r
-            JOIN persons p ON r.parent_id = p.id
-            WHERE r.child_id = ?
-            AND r.family_id = ?
-            AND p.gender = ?
-        """, (child_id, family_id, required_gender[parent_role]))
+        # Prevent ancestry cycles.
 
-        if cursor.fetchone():
-            return False, f"This member already has a {parent_role.lower()} recorded."
+        descendants = set()
+        frontier = {child["id"]}
 
-        # Prevent circular ancestry
-        cursor.execute("""
-            WITH RECURSIVE descendants(id) AS (
-                SELECT child_id
-                FROM relationships
-                WHERE parent_id = ? AND family_id = ?
+        while frontier:
 
-                UNION
+            current = frontier.pop()
 
-                SELECT r.child_id
-                FROM relationships r
-                JOIN descendants d ON r.parent_id = d.id
-                WHERE r.family_id = ?
-            )
-            SELECT id FROM descendants
-            WHERE id = ?
-        """, (child_id, family_id, family_id, parent_id))
+            for relationship in data["relationships"]:
 
-        if cursor.fetchone():
+                if relationship["parent_id"] == current:
+
+                    descendant = relationship["child_id"]
+
+                    if descendant not in descendants:
+                        descendants.add(descendant)
+                        frontier.add(descendant)
+
+        if parent["id"] in descendants:
             return False, "This relationship would create a family cycle."
 
-        cursor.execute("""
-            INSERT INTO relationships
-                (parent_id, child_id, family_id)
-            VALUES (?, ?, ?)
-        """, (parent_id, child_id, family_id))
-
-        connection.commit()
+        add_parent_relationship(
+            family_id,
+            parent["id"],
+            child["id"]
+        )
 
         return True, f"{parent_name} added as {parent_role.lower()} of {child_name}!"
 
-    except sqlite3.IntegrityError:
-
-        connection.rollback()
-
-        return False, "Relationship is invalid."
-
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
-
-    finally:
-        connection.close()
 
 
 # =====================================
@@ -535,160 +543,54 @@ def add_existing_parent(parent_name, child_name, parent_role, family_id):
 
 def delete_member(member_name, family_id):
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
     try:
 
-        cursor.execute("""
-            SELECT id
-            FROM persons
-            WHERE name = ? AND family_id = ?
-        """, (member_name, family_id))
+        editable, message = _check_editable_family(family_id)
 
-        member = cursor.fetchone()
+        if not editable:
+            return False, message
+
+        member = _get_person(member_name, family_id)
 
         if not member:
-            return False, "Member not found in selected family."
+            return False, "Member not found."
 
-        member_id = member[0]
+        data = _get_family_data(family_id)
 
-        # Count family members
-        cursor.execute("""
-            SELECT COUNT(*)
-            FROM persons
-            WHERE family_id = ?
-        """, (family_id,))
+        if len(data["persons"]) <= 1:
+            return False, "Cannot delete the last family member."
 
-        total_members = cursor.fetchone()[0]
-
-        # Preserve at least one member
-        if total_members <= 1:
-            return False, "Cannot delete the last member of a family. Delete the entire family instead."
-
-        # Delete parent-child relationships
-        cursor.execute("""
-            DELETE FROM relationships
-            WHERE family_id = ?
-            AND (parent_id = ? OR child_id = ?)
-        """, (family_id, member_id, member_id))
-
-        # Delete spouse relationships
-        cursor.execute("""
-            DELETE FROM spouse_relationships
-            WHERE family_id = ?
-            AND (person1_id = ? OR person2_id = ?)
-        """, (family_id, member_id, member_id))
-
-        # Delete member
-        cursor.execute("""
-            DELETE FROM persons
-            WHERE id = ? AND family_id = ?
-        """, (member_id, family_id))
-
-        connection.commit()
+        delete_person(family_id, member["id"])
 
         return True, f"{member_name} deleted successfully!"
 
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
-
-    finally:
-        connection.close()
 
 
 # =====================================
-# DELETE ENTIRE FAMILY
+# DELETE FAMILY
 # =====================================
 
 def delete_family(family_id):
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    ontology_path = None
-
     try:
 
-        cursor.execute("""
-            SELECT name
-            FROM families
-            WHERE id = ?
-        """, (family_id,))
-
-        family = cursor.fetchone()
+        family = get_family(family_id)
 
         if not family:
             return False, "Family not found."
 
-        family_name = family[0]
+        if family.get("is_demo"):
+            return False, "Khan Family demo cannot be deleted."
 
-        # Prevent deleting the last family
-        cursor.execute("""
-            SELECT COUNT(*)
-            FROM families
-        """)
+        repository_delete_family(family_id)
 
-        total_families = cursor.fetchone()[0]
-
-        if total_families <= 1:
-            return False, "Cannot delete the last remaining family."
-
-        # Delete parent-child relationships
-        cursor.execute("""
-            DELETE FROM relationships
-            WHERE family_id = ?
-        """, (family_id,))
-
-        # Delete spouse relationships
-        cursor.execute("""
-            DELETE FROM spouse_relationships
-            WHERE family_id = ?
-        """, (family_id,))
-
-        # Delete family members
-        cursor.execute("""
-            DELETE FROM persons
-            WHERE family_id = ?
-        """, (family_id,))
-
-        # Delete family
-        cursor.execute("""
-            DELETE FROM families
-            WHERE id = ?
-        """, (family_id,))
-
-        connection.commit()
-
-        # Remove generated ontology for this family
-        if family_id != 1:
-
-            ontology_path = (
-                BASE_DIR / "ontology" / f"family_{family_id}.owl"
-            )
-
-            if ontology_path.exists():
-                ontology_path.unlink()
-
-        return True, f"{family_name} and all its data deleted successfully!"
+        return True, f"{family['name']} deleted successfully!"
 
     except Exception as error:
-
-        connection.rollback()
-
         return False, str(error)
 
-    finally:
-        connection.close()
-
-
-# =====================================
-# READY
-# =====================================
 
 if __name__ == "__main__":
-    print("KinLogic Family Manager Ready!")
-
+    print("KinLogic Supabase Family Manager Ready!")

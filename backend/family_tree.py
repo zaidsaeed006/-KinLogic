@@ -1,50 +1,42 @@
-import sqlite3
 from pathlib import Path
 from graphviz import Digraph
-from backend.config import DB_PATH
+
+from backend.supabase_repository import get_family_data
+
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-
 def generate_family_tree(family_id=1, family_name="Khan Family"):
 
-    # Database Connection
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
+    # =====================================
+    # FETCH DATA FROM SUPABASE
+    # =====================================
 
-    cursor.execute("""
-        SELECT id, name, gender
-        FROM persons
-        WHERE family_id = ?
-        ORDER BY id
-    """, (family_id,))
+    data = get_family_data(family_id)
 
-    persons = cursor.fetchall()
+    persons = data["persons"]
+    relationships = data["relationships"]
+    spouse_relationships = data["spouse_relationships"]
 
-    cursor.execute("""
-        SELECT p1.name, p2.name
-        FROM relationships r
-        JOIN persons p1 ON r.parent_id = p1.id
-        JOIN persons p2 ON r.child_id = p2.id
-        WHERE r.family_id = ?
-    """, (family_id,))
+    if not persons:
+        raise ValueError("No family members found.")
 
-    relationships = cursor.fetchall()
+    # Map database IDs to safe Graphviz node IDs
+    person_nodes = {
+        person["id"]: f"person_{person['id'].replace('-', '_')}"
+        for person in persons
+    }
 
-    cursor.execute("""
-        SELECT p1.name, p2.name
-        FROM spouse_relationships s
-        JOIN persons p1 ON s.person1_id = p1.id
-        JOIN persons p2 ON s.person2_id = p2.id
-        WHERE s.family_id = ?
-    """, (family_id,))
+    person_names = {
+        person_nodes[person["id"]]: person["name"]
+        for person in persons
+    }
 
-    spouse_relationships = cursor.fetchall()
+    # =====================================
+    # MAIN FAMILY TREE
+    # =====================================
 
-    connection.close()
-
-    # Main Family Tree
     tree = Digraph("KinLogic")
 
     tree.attr(
@@ -61,7 +53,10 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
         fontcolor="#172B4D"
     )
 
-    # Person Card Design
+    # =====================================
+    # PERSON CARD DESIGN
+    # =====================================
+
     tree.attr(
         "node",
         shape="box",
@@ -72,8 +67,15 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
         penwidth="2.0"
     )
 
-    # Create Person Cards
-    for person_id, name, gender in persons:
+    # =====================================
+    # CREATE PERSON CARDS
+    # =====================================
+
+    for person in persons:
+
+        node_id = person_nodes[person["id"]]
+        name = person["name"]
+        gender = person["gender"]
 
         if gender.lower() == "male":
             fill = "#DBEAFE"
@@ -83,24 +85,36 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
             border = "#DB2777"
 
         tree.node(
-            name.lower(),
+            node_id,
             label=f"{name.title()}\n{gender.capitalize()}",
             fillcolor=fill,
             color=border,
             fontcolor="#172B4D"
         )
 
-    # Identify Parents
+    # =====================================
+    # IDENTIFY PARENTS
+    # =====================================
+
     family_groups = {}
 
-    for parent, child in relationships:
+    for relationship in relationships:
 
-        parent = parent.lower()
-        child = child.lower()
+        parent = person_nodes.get(
+            relationship["parent_id"]
+        )
 
-        family_groups.setdefault(child, set()).add(parent)
+        child = person_nodes.get(
+            relationship["child_id"]
+        )
 
-    # Identify Couples
+        if parent and child:
+            family_groups.setdefault(child, set()).add(parent)
+
+    # =====================================
+    # IDENTIFY COUPLES
+    # =====================================
+
     couples = {}
 
     # Existing parent-based couples
@@ -112,28 +126,46 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
             couples.setdefault(couple, []).append(child)
 
     # Explicit spouse relationships
-    for person1, person2 in spouse_relationships:
+    for relationship in spouse_relationships:
 
-        couple = tuple(sorted((
-            person1.lower(),
-            person2.lower()
-        )))
+        person1 = person_nodes.get(
+            relationship["person1_id"]
+        )
 
-        couples.setdefault(couple, [])
+        person2 = person_nodes.get(
+            relationship["person2_id"]
+        )
 
-    # Calculate Generations
+        if person1 and person2:
+
+            couple = tuple(sorted((person1, person2)))
+            couples.setdefault(couple, [])
+
+    # =====================================
+    # CALCULATE GENERATIONS
+    # =====================================
+
     generations = {
-        name.lower(): 0 for _, name, _ in persons
+        person_nodes[person["id"]]: 0
+        for person in persons
     }
 
     for _ in range(len(persons) * 2):
 
         changed = False
 
-        for parent, child in relationships:
+        for relationship in relationships:
 
-            parent = parent.lower()
-            child = child.lower()
+            parent = person_nodes.get(
+                relationship["parent_id"]
+            )
+
+            child = person_nodes.get(
+                relationship["child_id"]
+            )
+
+            if not parent or not child:
+                continue
 
             required_level = generations[parent] + 1
 
@@ -142,7 +174,7 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
                 generations[child] = required_level
                 changed = True
 
-        # Align Couples
+        # Align couples
         for couple in couples:
 
             first, second = couple
@@ -163,7 +195,10 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
         if not changed:
             break
 
-    # Create Couple Connections
+    # =====================================
+    # CREATE COUPLE CONNECTIONS
+    # =====================================
+
     for couple, children in couples.items():
 
         first, second = couple
@@ -212,7 +247,10 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
                 arrowhead="none"
             )
 
-    # Single Parent Connections
+    # =====================================
+    # SINGLE PARENT CONNECTIONS
+    # =====================================
+
     for child, parents in family_groups.items():
 
         if len(parents) == 1:
@@ -228,7 +266,10 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
                 arrowhead="none"
             )
 
-    # Organize Generations
+    # =====================================
+    # ORGANIZE GENERATIONS
+    # =====================================
+
     for generation in sorted(set(generations.values())):
 
         with tree.subgraph() as group:
@@ -240,9 +281,9 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
                 if level == generation:
                     group.node(person)
 
-    # =================================
+    # =====================================
     # COMPACT RELATIONSHIP LEGEND
-    # =================================
+    # =====================================
 
     with tree.subgraph(name="cluster_legend") as legend:
 
@@ -340,7 +381,7 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
             row2.node("child_line_end")
             row2.node("child_legend")
 
-        # Vertical spacing between rows
+        # Vertical spacing
         legend.edge(
             "couple_legend",
             "child_legend",
@@ -349,7 +390,10 @@ def generate_family_tree(family_id=1, family_name="Khan Family"):
             minlen="0"
         )
 
-    # Keep Legend Below Family Tree
+    # =====================================
+    # KEEP LEGEND BELOW FAMILY TREE
+    # =====================================
+
     if generations:
 
         last_generation = max(generations.values())
@@ -386,4 +430,4 @@ if __name__ == "__main__":
         view=True
     )
 
-    print("Professional Family Tree Generated Successfully!")
+    print("Professional Supabase Family Tree Generated Successfully!")

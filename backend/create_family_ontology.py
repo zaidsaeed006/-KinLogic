@@ -1,69 +1,43 @@
-import sqlite3
-from pathlib import Path
-from owlready2 import *
-from backend.config import DB_PATH
+import uuid
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from owlready2 import (
+    Thing,
+    ObjectProperty,
+    SymmetricProperty,
+    get_ontology
+)
 
-ONTOLOGY_DIR = BASE_DIR / "ontology"
+from backend.supabase_repository import (
+    get_family,
+    get_family_data
+)
 
 
 def create_family_ontology(family_id, family_name):
 
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
+    # Always fetch current authorized data from Supabase.
 
-    try:
+    family = get_family(family_id)
 
-        # Check Family
-        cursor.execute("""
-            SELECT f.id
-            FROM families AS f
-            WHERE f.id = ?
-        """, (family_id,))
+    if not family:
+        raise ValueError("Family not found or access denied.")
 
-        if not cursor.fetchone():
-            raise ValueError("Family not found!")
+    data = get_family_data(family_id)
 
-        # Get Family Members
-        cursor.execute("""
-            SELECT p.id, p.name, p.gender
-            FROM persons AS p
-            WHERE p.family_id = ?
-            ORDER BY p.id
-        """, (family_id,))
+    persons = data["persons"]
+    relationships = data["relationships"]
+    spouse_relationships = data["spouse_relationships"]
 
-        persons = cursor.fetchall()
+    # Unique ontology IRI prevents stale cached individuals.
 
-        # Get Parent Relationships
-        cursor.execute("""
-            SELECT r.parent_id, r.child_id
-            FROM relationships AS r
-            WHERE r.family_id = ?
-        """, (family_id,))
+    ontology_id = uuid.uuid4().hex
 
-        relationships = cursor.fetchall()
-
-        # Get Spouse Relationships
-        cursor.execute("""
-            SELECT s.person1_id, s.person2_id
-            FROM spouse_relationships AS s
-            WHERE s.family_id = ?
-        """, (family_id,))
-
-        spouse_relationships = cursor.fetchall()
-
-    finally:
-        connection.close()
-
-    # Create Separate Ontology
     onto = get_ontology(
-        f"http://kinlogic.org/ontology/family_{family_id}"
+        f"http://kinlogic.org/ontology/{ontology_id}"
     )
 
     with onto:
 
-        # Classes
         class Person(Thing):
             pass
 
@@ -73,7 +47,6 @@ def create_family_ontology(family_id, family_name):
         class Female(Person):
             pass
 
-        # Parent Properties
         class hasParent(ObjectProperty):
             domain = [Person]
             range = [Person]
@@ -84,12 +57,10 @@ def create_family_ontology(family_id, family_name):
 
         hasChild.inverse_property = hasParent
 
-        # Spouse Property
         class hasSpouse(ObjectProperty, SymmetricProperty):
             domain = [Person]
             range = [Person]
 
-        # Other Properties
         class hasSibling(ObjectProperty, SymmetricProperty):
             domain = [Person]
             range = [Person]
@@ -110,65 +81,70 @@ def create_family_ontology(family_id, family_name):
             domain = [Person]
             range = [Person]
 
-        # Create Individuals
         individuals = {}
 
-        for person_id, name, gender in persons:
+        # Only currently existing database members are included.
+
+        for person in persons:
+
+            person_id = person["id"]
 
             individual_name = (
-                name.strip().lower().replace(" ", "_")
+                "person_" + str(person_id).replace("-", "_")
             )
 
-            if gender.lower() == "male":
+            if person["gender"].lower() == "male":
                 individual = Male(individual_name)
 
             else:
                 individual = Female(individual_name)
 
+            # Human-readable label, safely attached as ontology data.
+            individual.label = [person["name"]]
+
             individuals[person_id] = individual
 
-        # Add Parent Relationships
-        for parent_id, child_id in relationships:
+        # Parent relationships.
 
-            if parent_id in individuals and child_id in individuals:
+        for relationship in relationships:
 
-                child = individuals[child_id]
-                parent = individuals[parent_id]
+            parent = individuals.get(
+                relationship["parent_id"]
+            )
 
+            child = individuals.get(
+                relationship["child_id"]
+            )
+
+            if parent and child:
                 child.hasParent.append(parent)
 
-        # Add Spouse Relationships
-        for person1_id, person2_id in spouse_relationships:
+        # Spouse relationships.
 
-            if person1_id in individuals and person2_id in individuals:
+        for relationship in spouse_relationships:
 
-                person1 = individuals[person1_id]
-                person2 = individuals[person2_id]
+            person1 = individuals.get(
+                relationship["person1_id"]
+            )
 
+            person2 = individuals.get(
+                relationship["person2_id"]
+            )
+
+            if person1 and person2:
                 person1.hasSpouse.append(person2)
 
-    # Save Separate Ontology
-    ONTOLOGY_DIR.mkdir(exist_ok=True)
+    # No ontology file is saved to shared disk.
+    # Each call creates a fresh in-memory ontology.
 
-    output_path = ONTOLOGY_DIR / f"family_{family_id}.owl"
-
-    onto.save(
-        file=str(output_path),
-        format="rdfxml"
-    )
-
-    print("\nFamily Ontology Created Successfully!")
+    print("Family Ontology Created Successfully!")
     print("Family:", family_name)
-    print("Family ID:", family_id)
-    print("Total Members:", len(persons))
+    print("Current Members:", len(persons))
     print("Parent Relationships:", len(relationships))
     print("Spouse Relationships:", len(spouse_relationships))
-    print("Saved File:", output_path)
 
     return onto
 
 
 if __name__ == "__main__":
-
-    print("Family Ontology Generator Ready!")
-    print("Existing Khan Family ontology will remain unchanged.")
+    print("KinLogic In-Memory Ontology Generator Ready!")

@@ -1,3 +1,4 @@
 streamlit
 owlready2
 graphviz
+supabase

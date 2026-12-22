@@ -1,152 +1,223 @@
-
-import sqlite3
-import subprocess
+import re
 import shutil
+import subprocess
+import tempfile
+
 from pathlib import Path
-from backend.config import DB_PATH
+
+from backend.supabase_repository import get_family_data
+
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-
 RULES_PATH = BASE_DIR / "prolog" / "rules.pl"
-FACTS_PATH = BASE_DIR / "backend" / "database_facts.pl"
 
 # Automatically detect SWI-Prolog
 SWIPL = shutil.which("swipl")
 
 if not SWIPL:
     windows_path = Path(r"C:\Program Files\swipl\bin\swipl.exe")
+
     if windows_path.exists():
         SWIPL = str(windows_path)
 
 
+# =====================================
+# ALLOWED RELATIONSHIPS
+# =====================================
+
+ALLOWED_PREDICATES = [
+    "father",
+    "mother",
+    "child",
+    "sibling",
+    "brother",
+    "sister",
+    "grandparent",
+    "grandfather",
+    "grandmother",
+    "uncle",
+    "aunt",
+    "cousin",
+    "great_grandparent",
+    "spouse",
+    "husband",
+    "wife"
+]
+
+
+# =====================================
+# SAFE PROLOG ATOM
+# =====================================
+
+def _safe_atom(name):
+
+    name = name.strip().lower()
+
+    if not name.replace(" ", "").isalpha():
+        raise ValueError("Invalid person name.")
+
+    return re.sub(r"\s+", "_", name)
+
+
+# =====================================
+# LOAD FACTS
+# =====================================
+
 def load_facts(family_id):
 
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
+    data = get_family_data(family_id)
 
-    cursor.execute("""
-        SELECT name, gender
-        FROM persons
-        WHERE family_id = ?
-    """, (family_id,))
+    persons = data["persons"]
+    relationships = data["relationships"]
+    spouses = data["spouse_relationships"]
 
-    persons = cursor.fetchall()
+    facts = []
 
-    cursor.execute("""
-        SELECT p1.name, p2.name
-        FROM relationships r
-        JOIN persons p1 ON r.parent_id = p1.id
-        JOIN persons p2 ON r.child_id = p2.id
-        WHERE r.family_id = ?
-    """, (family_id,))
+    person_atoms = {
+        person["id"]: _safe_atom(person["name"])
+        for person in persons
+    }
 
-    relationships = cursor.fetchall()
+    # Person facts
+    for person in persons:
 
-    cursor.execute("""
-        SELECT p1.name, p2.name
-        FROM spouse_relationships s
-        JOIN persons p1 ON s.person1_id = p1.id
-        JOIN persons p2 ON s.person2_id = p2.id
-        WHERE s.family_id = ?
-    """, (family_id,))
+        name = _safe_atom(person["name"])
+        gender = person["gender"].lower()
 
-    spouses = cursor.fetchall()
+        if gender == "male":
+            facts.append(f"male({name}).")
 
-    connection.close()
+        elif gender == "female":
+            facts.append(f"female({name}).")
 
-    with open(FACTS_PATH, "w", encoding="utf-8") as file:
+    # Parent relationships
+    for relationship in relationships:
 
-        for name, gender in persons:
-            name = name.lower()
+        parent = person_atoms.get(
+            relationship["parent_id"]
+        )
 
-            if gender.lower() == "male":
-                file.write(f"male({name}).\n")
-            else:
-                file.write(f"female({name}).\n")
+        child = person_atoms.get(
+            relationship["child_id"]
+        )
 
-        for parent, child in relationships:
-            file.write(
-                f"parent({parent.lower()}, {child.lower()}).\n"
+        if parent and child:
+            facts.append(
+                f"parent({parent}, {child})."
             )
 
-        for person1, person2 in spouses:
-            file.write(
-                f"spouse_fact({person1.lower()}, {person2.lower()}).\n"
-            )
-            file.write(
-                f"spouse_fact({person2.lower()}, {person1.lower()}).\n"
+    # Spouse relationships
+    for relationship in spouses:
+
+        person1 = person_atoms.get(
+            relationship["person1_id"]
+        )
+
+        person2 = person_atoms.get(
+            relationship["person2_id"]
+        )
+
+        if person1 and person2:
+
+            facts.append(
+                f"spouse_fact({person1}, {person2})."
             )
 
+            facts.append(
+                f"spouse_fact({person2}, {person1})."
+            )
+
+    return facts, person_atoms
+
+
+# =====================================
+# RUN RELATIONSHIP QUERY
+# =====================================
 
 def run_query(predicate, person, family_id=1):
 
-    allowed = [
-        "father", "mother", "child", "sibling",
-        "brother", "sister", "grandparent",
-        "grandfather", "grandmother", "uncle",
-        "aunt", "cousin", "great_grandparent",
-        "spouse", "husband", "wife"
-    ]
-
-    if predicate not in allowed:
+    if predicate not in ALLOWED_PREDICATES:
         return "Invalid relationship"
 
-    person = person.strip().lower()
+    try:
+        person_atom = _safe_atom(person)
 
-    if not person.isalpha():
+    except ValueError:
         return "Invalid person name"
 
     if not SWIPL:
-        return "SWI-Prolog is not installed or not available in PATH."
+        return (
+            "SWI-Prolog is not installed "
+            "or not available in PATH."
+        )
 
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
+    if not RULES_PATH.exists():
+        return "Prolog rules file not found."
 
-    cursor.execute("""
-        SELECT id
-        FROM persons
-        WHERE LOWER(name) = LOWER(?)
-        AND family_id = ?
-    """, (person, family_id))
+    try:
 
-    exists = cursor.fetchone()
-    connection.close()
+        # Fetch family facts from Supabase
+        facts, person_atoms = load_facts(family_id)
 
-    if not exists:
-        return "Person not found in selected family."
+        # Check whether person exists
+        if person_atom not in person_atoms.values():
+            return "Person not found in selected family."
 
-    load_facts(family_id)
+        # Build query
+        goal = (
+            f"findall(X, {predicate}(X,{person_atom}), Results), "
+            f"writeln(Results)"
+        )
 
-    goal = (
-        f"findall(X, {predicate}(X,{person}), Results), "
-        f"writeln(Results)"
-    )
+        # Separate temporary file for every query
+        with tempfile.TemporaryDirectory(
+            prefix="kinlogic_"
+        ) as temp_directory:
 
-    result = subprocess.run(
-        [
-            SWIPL,
-            "-q",
-            "-s", str(RULES_PATH),
-            "-s", str(FACTS_PATH),
-            "-g", goal,
-            "-t", "halt"
-        ],
-        capture_output=True,
-        text=True
-    )
+            facts_path = (
+                Path(temp_directory) / "family_facts.pl"
+            )
 
-    if result.returncode != 0:
-        return result.stderr
+            with open(
+                facts_path,
+                "w",
+                encoding="utf-8"
+            ) as file:
 
-    return result.stdout.strip()
+                file.write("\n".join(facts))
+                file.write("\n")
 
+            result = subprocess.run(
+                [
+                    SWIPL,
+                    "-q",
+                    "-s", str(RULES_PATH),
+                    "-s", str(facts_path),
+                    "-g", goal,
+                    "-t", "halt"
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15
+            )
+
+        if result.returncode != 0:
+            return result.stderr.strip() or "Prolog query failed."
+
+        return result.stdout.strip()
+
+    except subprocess.TimeoutExpired:
+        return "Prolog query timed out."
+
+    except Exception as error:
+        return str(error)
+
+
+# =====================================
+# READY
+# =====================================
 
 if __name__ == "__main__":
 
-    print("KinLogic Prolog Engine Test")
-
-    answer = run_query("wife", "Ahmed", 2)
-
-    print("Wife of Ahmed:", answer)
-
+    print("KinLogic Supabase Prolog Engine Ready!")
